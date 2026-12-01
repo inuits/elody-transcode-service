@@ -39,6 +39,15 @@ from urllib3.exceptions import IncompleteRead, ProtocolError
 
 Image.MAX_IMAGE_PIXELS = None
 
+# Filenames are capped at 255 bytes; leave room for the zip's "-<timestamp>.zip".
+MAX_NAME_BYTES = 150
+
+
+def _safe_file_name(name: str) -> str:
+    name = parse_filename_unfriendly_string(name.strip()) or ""
+    return name.encode()[:MAX_NAME_BYTES].decode(errors="ignore").strip()
+
+
 CONFLICT_RETRY_ATTEMPTS = 4
 CONFLICT_RETRY_DELAYS = (0.25, 0.5, 1.0)
 CONFLICT_RETRY_JITTER = 0.1
@@ -95,11 +104,18 @@ class Transcoder(metaclass=Singleton):
         entity_ids,
         headers=None,
         user_email=None,
+        entity_name_key=None,
     ):
         mediafile_ids = []
+        used_folder_names = set()
         for entity_id in entity_ids:
             entity = self.__get_entity(entity_id)
-            entity_identifier = self.__get_entity_identifier_for_csv(entity)
+            entity_identifier = self.__get_entity_folder_name(entity, entity_name_key)
+            if entity_identifier in used_folder_names:
+                entity_identifier = (
+                    f"{entity_identifier} ({self.__get_entity_identifier_for_csv(entity)})"
+                )
+            used_folder_names.add(entity_identifier)
             entity_mediafiles = self.__get_entity_mediafiles(entity_id, headers)
             for mediafile in entity_mediafiles.get("results", []):
                 mediafile_ids.append(get_raw_id(mediafile))
@@ -250,6 +266,12 @@ class Transcoder(metaclass=Singleton):
 
     def __get_entity_identifier_for_csv(self, entity):
         return parse_filename_unfriendly_string(entity.get("id", None)) or entity["_id"]
+
+    def __get_entity_folder_name(self, entity, entity_name_key=None):
+        name = get_item_metadata_value(entity, entity_name_key) if entity_name_key else ""
+        if isinstance(name, str) and (safe_name := _safe_file_name(name)):
+            return safe_name
+        return self.__get_entity_identifier_for_csv(entity)
 
     def __get_entity_mediafiles(self, entity_id, headers=None):
         entity_mediafiles_url = (
@@ -562,10 +584,9 @@ class Transcoder(metaclass=Singleton):
             app.logger.debug(f"received zip_upload_link {zip_upload_link}\n\n")
             req = self.__make_upload_zip_request(zip_upload_link, zip)
             if req.status_code != 201:
-                app.logger.warning(
-                    f"Failed to upload zip to download entity, status code: {req.status_code}",
+                raise RuntimeError(
+                    f"Failed to upload zip to download entity, status code: {req.status_code}: {req.text[:500]}",
                 )
-                return
             zip_location.unlink()
 
     def add_width_height(self, mediafile, read_location: Path, headers=None):
@@ -615,6 +636,20 @@ class Transcoder(metaclass=Singleton):
                 "%Y-%m-%d_%H-%M-%S",
             )
             download_entity_title = request_body.get("download_entity_title")
+            entity_ids = request_body.get("entities", [])
+            entity_name_key = request_body.get("entity_name_key")
+            if entity_name_key and len(entity_ids) == 1:
+                try:
+                    download_entity_title = self.__get_entity_folder_name(
+                        self.__get_entity(entity_ids[0]), entity_name_key
+                    )
+                except Exception:
+                    app.logger.exception(
+                        f"Could not name the zip after {entity_ids[0]}, using the title."
+                    )
+            download_entity_title = (
+                _safe_file_name(download_entity_title or "") or "Download"
+            )
             zip_location = (
                 temp_dir_path / f"{download_entity_title}-{datetime_string}.zip"
             )
@@ -626,9 +661,10 @@ class Transcoder(metaclass=Singleton):
                     mediafiles_for_entity = self.__add_entities_to_zip(
                         zip,
                         temp_dir_path,
-                        request_body.get("entities", []),
+                        entity_ids,
                         headers,
                         user_email=user_email,
+                        entity_name_key=entity_name_key,
                     )
                     app.logger.debug(
                         f"Finished adding entities for {download_entity_id}."
@@ -728,6 +764,9 @@ class Transcoder(metaclass=Singleton):
                         download_entity_id, "Finished", headers
                     )
                 except Exception:  # noqa: BLE001
+                    app.logger.exception(
+                        f"Could not upload the zip for {download_entity_id}."
+                    )
                     self.__set_download_entity_progress(
                         download_entity_id, "Failed", headers
                     )
