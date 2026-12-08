@@ -173,7 +173,7 @@ def create_zip(message: Message):
     except Exception as ex:  # noqa: BLE001
         app.logger.error(f"Could not create ZIP-file {ex}")
         app.logger.exception(ex, stack_info=True)
-        message.nack(requeue=True)
+        message.reject(requeue=True)
 
 
 @get_rabbit().queue(
@@ -195,7 +195,7 @@ def transcode_to_jpeg(message: Message):
         __do_transcode(body, "jpeg", ["image/"], "Transcoding {} to jpeg failed with:")
         message.ack()
     except:
-        message.nack(requeue=True)
+        message.reject(requeue=True)
 
 
 @get_rabbit().queue(
@@ -217,7 +217,7 @@ def transcode_to_ptiff(message: Message):
         __do_transcode(body, "ptiff", ["image/"], "Transcoding {} to ptif failed with:")
         message.ack()
     except:
-        message.nack(requeue=True)
+        message.reject(requeue=True)
 
 
 @get_rabbit().queue(
@@ -238,7 +238,7 @@ def transcode_to_mp3(message: Message):
         __do_transcode(body, "mp3", ["audio/"], "Transcoding {} to mp3 failed with:")
         message.ack()
     except:
-        message.nack(requeue=True)
+        message.reject(requeue=True)
 
 
 @get_rabbit().queue(
@@ -260,4 +260,4 @@ def transcode_to_mp4(message: Message):
         __do_transcode(body, "mp4", ["video/"], "Transcoding {} to mp4 failed with:")
         message.ack()
     except:
-        message.nack(requeue=True)
+        message.reject(requeue=True)
