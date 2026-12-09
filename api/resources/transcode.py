@@ -100,6 +100,7 @@ class ZipTranscode(BaseTranscode):
             job_type="Download Creation",
             get_rabbit=get_rabbit,
             user_email=get_user_context().id,
+            id_of_document_job_was_initiated_for=data.get("download_entity_id"),
         )
         event = to_dict(CloudEvent(attributes, data))
         get_rabbit().send(event, routing_key=f"{ROUTING_KEY_PREFIX}.create_zip")
