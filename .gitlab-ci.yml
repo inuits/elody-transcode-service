@@ -1,19 +1,20 @@
 ---
 variables:
   UV_IMAGE_PREFIX: kearblx6.c1.gra9.container-registry.ovh.net/ghcr
-  IMAGE_NAME: dams-base-transcoder
 
 include:
-  - component: $CI_SERVER_FQDN/rnd/inuits/dams/ci-components/build-security-deliver@v0.0.7
+  - component: $CI_SERVER_FQDN/rnd/inuits/dams/ci-components/build-security-deliver@v0.0.11
     inputs:
-      image_name: ${IMAGE_NAME}
+      # Literal on purpose: the sbom:attestation job defines its own IMAGE_NAME
+      # variable, so passing ${IMAGE_NAME} makes it reference itself.
+      image_name: dams-base-transcoder
       dockerfile_path: docker/uv.Dockerfile
       build_args:
         - UV_IMAGE_PREFIX=${UV_IMAGE_PREFIX}
 
-  - component: $CI_SERVER_FQDN/rnd/inuits/dams/ci-components/deliver-customers@v0.0.7
+  - component: $CI_SERVER_FQDN/rnd/inuits/dams/ci-components/deliver-customers@v0.0.11
     inputs:
-      image_name: ${IMAGE_NAME}
+      image_name: dams-base-transcoder
       values_key: .base-transcoder
       customers:
         - CUSTOMER: digipolis-damsv2
