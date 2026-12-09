@@ -173,9 +173,7 @@ def create_zip(message: Message):
     except Exception as ex:  # noqa: BLE001
         app.logger.error(f"Could not create ZIP-file {ex}")
         app.logger.exception(ex, stack_info=True)
-        # create_zip has already failed the job and the download; a retry
-        # would flip the download back to "In Progress" behind a failed job.
-        message.reject(requeue=False)
+        message.reject(requeue=True)
 
 
 @get_rabbit().queue(
