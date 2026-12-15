@@ -48,9 +48,9 @@ def _safe_file_name(name: str) -> str:
     return name.encode()[:MAX_NAME_BYTES].decode(errors="ignore").strip()
 
 
-CONFLICT_RETRY_ATTEMPTS = 4
-CONFLICT_RETRY_DELAYS = (0.25, 0.5, 1.0)
-CONFLICT_RETRY_JITTER = 0.1
+CONFLICT_RETRY_ATTEMPTS = 6
+# One wait fewer than the attempts: there is no wait after the last attempt
+CONFLICT_RETRY_DELAYS = (0.25, 0.5, 1.0, 2.0, 4.0)
 OPTIMISTIC_CONCURRENCY_MESSAGE = "Optimistic concurrency failure"
 
 
@@ -458,10 +458,10 @@ class Transcoder(metaclass=Singleton):
             app.logger.warning(
                 f"Concurrency conflict on {method} {url}, retrying (attempt {attempt}/{CONFLICT_RETRY_ATTEMPTS})"
             )
-            time.sleep(
-                CONFLICT_RETRY_DELAYS[attempt - 1]
-                + random.uniform(0, CONFLICT_RETRY_JITTER)
-            )
+            # The jitter grows with the delay, so writers that conflicted
+            # together spread out instead of retrying in step
+            delay = CONFLICT_RETRY_DELAYS[attempt - 1]
+            time.sleep(delay + random.uniform(0, delay))
         return req
 
     def __set_download_entity_progress(

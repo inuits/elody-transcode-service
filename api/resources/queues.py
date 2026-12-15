@@ -1,15 +1,19 @@
 from os import getenv
+from time import sleep
 
 import app
+import requests
 from amqpstorm import Message
 from converter.ffmpeg import FFMpegConvertError
 from elody.job import (
     add_document_to_job,
     fail_job,
     finish_job,
+    finish_job_with_warning,
     init_job,
     start_job,
 )
+from elody.util import get_boolean_env, get_raw_id
 from rabbit import get_rabbit
 from storage.http_storage_service import HttpStorageService
 from transcoders import Transcoder
@@ -64,11 +68,79 @@ def __filesize_warning(filesize: str) -> bool:
     return size_bytes > 1 * units["gb"]
 
 
+VIDEO_THUMBNAIL_GENERATION = get_boolean_env("VIDEO_THUMBNAIL_GENERATION", False)
+MAX_REQUEUE_WAIT_SECONDS = 120
+
+
+def __get_mediafile_state(data):
+    """Look the mediafile up again: ("deleted" | "found" | "unknown", mediafile).
+
+    Anything that is not a clear answer is "unknown", so a failing lookup never
+    stops a transcode and never makes us drop one.
+    """
+    headers = {
+        "Authorization": f"Bearer {getenv('STATIC_JWT')}",
+        "X-From-Service": "transcode-service",
+        **(data.get("headers") or {}),
+    }
+    try:
+        response = requests.get(
+            f"{getenv('COLLECTION_API_URL', '')}/mediafiles/{get_raw_id(data['mediafile'])}",
+            headers=headers,
+            timeout=30,
+        )
+        if response.status_code == 404:
+            return "deleted", {}
+        if response.status_code == 200:
+            return "found", response.json()
+    except Exception as ex:  # noqa: BLE001
+        app.logger.warning(f"Could not look up the mediafile again: {ex}")
+    return "unknown", {}
+
+
+def __is_transcode_done(operation, mediafile):
+    display_filename = mediafile.get("display_filename")
+    thumbnail_filename = mediafile.get("thumbnail_filename")
+    # The collection-api answers with the display_filename when the
+    # thumbnail_filename is empty, so only a different value is a real thumbnail
+    has_own_thumbnail = bool(thumbnail_filename) and (
+        thumbnail_filename != display_filename
+    )
+    match operation:
+        case "jpeg":
+            return has_own_thumbnail
+        case "mp4":
+            return bool(display_filename) and (
+                not VIDEO_THUMBNAIL_GENERATION or has_own_thumbnail
+            )
+        case "ptiff" | "mp3":
+            return bool(display_filename)
+    return False
+
+
+def __get_requeue_wait(message):
+    headers = (message.properties or {}).get("headers") or {}
+    try:
+        delivery_count = int(headers.get("x-delivery-count", 0))
+    except (TypeError, ValueError):
+        delivery_count = 0
+    return min(MAX_REQUEUE_WAIT_SECONDS, 10 * 2**delivery_count)
+
+
+def __reject_with_backoff(message):
+    # Without a wait the message is back on the queue immediately, so all of
+    # its deliveries are used up within seconds, while the writer we conflicted
+    # with is probably still busy
+    sleep(__get_requeue_wait(message))
+    message.reject(requeue=True)
+
+
 def __do_transcode(
     body,
     operation,
     mimetypes,
     error_message,
+    redelivered=False,
 ):
     format_error_message = None
     data = body["data"]
@@ -104,6 +176,24 @@ def __do_transcode(
                 f"Filesize {filesize} large for mediafile {data['mediafile']['_id']}, may cause OOM"
             )
         start_job(job_id, get_rabbit=get_rabbit)
+        if redelivered and not ignore_duplicates:
+            # An earlier delivery may have finished the work before it failed
+            # on something else, or the mediafile may have been deleted since
+            state, mediafile = __get_mediafile_state(data)
+            if state == "deleted":
+                fail_job(
+                    job_id,
+                    get_rabbit=get_rabbit,
+                    exception_message="Mediafile was deleted, nothing to transcode",
+                )
+                return
+            if state == "found" and __is_transcode_done(operation, mediafile):
+                finish_job_with_warning(
+                    job_id,
+                    info_message="Transcode already exists, skipped redelivered message",
+                    get_rabbit=get_rabbit,
+                )
+                return
         if "headers" in data:
             transcoder = Transcoder.get_transcoder(operation, storage_service)
             transcoder.transcode(
@@ -136,6 +226,17 @@ def __do_transcode(
         app.logger.exception(ex, stack_info=True)
         raise
     except Exception as ex:
+        if __get_mediafile_state(data)[0] == "deleted":
+            # Retrying cannot work, so acknowledge the message instead of requeuing
+            app.logger.warning(
+                f"Mediafile {get_raw_id(data['mediafile'])} was deleted during the transcode: {ex}"
+            )
+            fail_job(
+                job_id,
+                get_rabbit=get_rabbit,
+                exception_message="Mediafile was deleted, nothing to transcode",
+            )
+            return
         format_error_message = (
             f"{error_message.format(data['mediafile']['filename'])} {ex}"
         )
@@ -192,10 +293,16 @@ def transcode_to_jpeg(message: Message):
 
     body = message.json()
     try:
-        __do_transcode(body, "jpeg", ["image/"], "Transcoding {} to jpeg failed with:")
+        __do_transcode(
+            body,
+            "jpeg",
+            ["image/"],
+            "Transcoding {} to jpeg failed with:",
+            redelivered=bool(message.redelivered),
+        )
         message.ack()
     except:
-        message.reject(requeue=True)
+        __reject_with_backoff(message)
 
 
 @get_rabbit().queue(
@@ -214,10 +321,16 @@ def transcode_to_ptiff(message: Message):
 
     body = message.json()
     try:
-        __do_transcode(body, "ptiff", ["image/"], "Transcoding {} to ptif failed with:")
+        __do_transcode(
+            body,
+            "ptiff",
+            ["image/"],
+            "Transcoding {} to ptif failed with:",
+            redelivered=bool(message.redelivered),
+        )
         message.ack()
     except:
-        message.reject(requeue=True)
+        __reject_with_backoff(message)
 
 
 @get_rabbit().queue(
@@ -235,10 +348,16 @@ def transcode_to_ptiff(message: Message):
 def transcode_to_mp3(message: Message):
     body = message.json()
     try:
-        __do_transcode(body, "mp3", ["audio/"], "Transcoding {} to mp3 failed with:")
+        __do_transcode(
+            body,
+            "mp3",
+            ["audio/"],
+            "Transcoding {} to mp3 failed with:",
+            redelivered=bool(message.redelivered),
+        )
         message.ack()
     except:
-        message.reject(requeue=True)
+        __reject_with_backoff(message)
 
 
 @get_rabbit().queue(
@@ -257,7 +376,13 @@ def transcode_to_mp3(message: Message):
 def transcode_to_mp4(message: Message):
     body = message.json()
     try:
-        __do_transcode(body, "mp4", ["video/"], "Transcoding {} to mp4 failed with:")
+        __do_transcode(
+            body,
+            "mp4",
+            ["video/"],
+            "Transcoding {} to mp4 failed with:",
+            redelivered=bool(message.redelivered),
+        )
         message.ack()
     except:
-        message.reject(requeue=True)
+        __reject_with_backoff(message)
